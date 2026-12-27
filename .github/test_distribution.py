@@ -122,6 +122,18 @@ def pinned_digests():
     return {filename: digest for digest, filename in (line.split() for line in receipt.read_text().splitlines())}
 
 
+def normalize_wheel_platform(wheel):
+    """Match the ZIP creator field of the reviewed Windows-built pure Python wheel."""
+    with tempfile.TemporaryDirectory(dir=wheel.parent) as directory:
+        target = Path(directory) / wheel.name
+        with zipfile.ZipFile(wheel) as source, zipfile.ZipFile(target, "w") as output:
+            for member in source.infolist():
+                data = source.read(member)
+                member.create_system = 0
+                output.writestr(member, data)
+        target.replace(wheel)
+
+
 def build_in_isolation(dist):
     repository = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory() as directory:
@@ -132,6 +144,8 @@ def build_in_isolation(dist):
         python = builder.ensure_directories(environment).env_exec_cmd
         subprocess.run([python, "-m", "pip", "install", "build", "hatchling==1.31.0"], check=True)
         subprocess.run([python, "-m", "build", "--no-isolation", "--outdir", str(dist), str(repository)], check=True, cwd=scratch)
+        wheel, = dist.glob("*.whl")
+        normalize_wheel_platform(wheel)
 
 
 def check_dev_push():

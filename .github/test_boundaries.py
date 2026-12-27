@@ -4,11 +4,12 @@ from pathlib import Path
 from types import SimpleNamespace
 import sys
 import venv
+import zipfile
 
 import pytest
 
 from check_installed import CheckCommercialImports, CheckLocalConnections, check_packages, check_source
-from test_distribution import check_provider_python, verify
+from test_distribution import check_provider_python, normalize_wheel_platform, pinned_digests, verify
 
 
 def test_provider_launcher_checks_the_environment_it_starts(tmp_path):
@@ -31,6 +32,34 @@ def test_unreviewed_filenames_fail_before_installation(tmp_path):
     (tmp_path / "wright_workflow-1.2.3-py3-none-any.whl").touch()
     (tmp_path / "wright_workflow-1.2.3.tar.gz").touch()
     with pytest.raises(ValueError, match="exactly the reviewed wheel and sdist"):
+        verify(tmp_path)
+
+
+def test_wheel_platform_reproduces_the_reference_bytes(tmp_path):
+    def build(platform, content):
+        path = tmp_path / f"{platform}.whl"
+        with zipfile.ZipFile(path, "w") as archive:
+            for name in ("engine/module.py", "engine.dist-info/RECORD"):
+                member = zipfile.ZipInfo(name)
+                member.create_system = platform
+                member.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(member, content)
+        return path
+
+    reference = build(0, b"line one\r\n").read_bytes()
+    unix = build(3, b"line one\r\n")
+    assert unix.read_bytes() != reference
+    normalize_wheel_platform(unix)
+    assert unix.read_bytes() == reference
+    changed = build(3, b"line one\n")
+    normalize_wheel_platform(changed)
+    assert changed.read_bytes() != reference
+
+
+def test_unreviewed_bytes_fail_before_installation(tmp_path):
+    for filename in pinned_digests():
+        (tmp_path / filename).write_bytes(b"unreviewed")
+    with pytest.raises(ValueError, match="differs from the reviewed shared artifact"):
         verify(tmp_path)
 
 
