@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "wright-workflow"
-version = "0.1.0.dev3"
+version = "0.1.0.dev4"
 description = "Native Wright workflow format, parser and reference executor"
 readme = "FORMAT.md"
 license = "MIT"

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
+import stat
 import struct
 from dataclasses import asdict, dataclass
 from pathlib import PurePosixPath
@@ -138,50 +140,40 @@ def file_result(output: dict, provenance: Provenance) -> EngineeringResult:
     )
 
 
-def _dimensions(raw, mime):
+def _dimensions(stream, mime):
+    """Inspect the header only. Never buffer the encoded image for a receipt."""
+    stream.seek(0)
     if mime == "image/png":
-        if len(raw) < 33 or raw[:8] != b"\x89PNG\r\n\x1a\n" or raw[12:16] != b"IHDR":
-            raise ValueError("invalid_image_header")
-        return struct.unpack(">II", raw[16:24])
-    if mime != "image/jpeg" or not raw.startswith(b"\xff\xd8\xff"):
+        raw = stream.read(33)
+        if len(raw) == 33 and raw[12:16] == b"IHDR":
+            return struct.unpack(">II", raw[16:24])
         raise ValueError("invalid_image_header")
-    offset = 2
-    while offset + 3 < len(raw):
-        if raw[offset] != 0xFF:
-            raise ValueError("invalid_image_header")
-        while offset < len(raw) and raw[offset] == 0xFF:
-            offset += 1
-        if offset >= len(raw):
+
+    # The signature has already been checked by image_media_type. A JPEG
+    # segment's two-byte length includes itself but excludes its marker.
+    stream.seek(2)
+    while stream.read(1) == b"\xff":
+        code = stream.read(1)
+        while code == b"\xff":
+            code = stream.read(1)
+        if not code or code in (b"\xd9", b"\xda"):
             break
-        marker = raw[offset]
-        offset += 1
-        if marker in {0xD8, 0x01, *range(0xD0, 0xD8)}:
+        if code == b"\x01" or 0xD0 <= code[0] <= 0xD8:
             continue
-        if marker in {0xD9, 0xDA} or offset + 2 > len(raw):
+        field = stream.read(2)
+        if len(field) != 2:
             break
-        length = int.from_bytes(raw[offset : offset + 2], "big")
-        if length < 2 or offset + length > len(raw):
+        count = int.from_bytes(field, "big") - 2
+        if count < 0:
             break
-        if marker in {
-            0xC0,
-            0xC1,
-            0xC2,
-            0xC3,
-            0xC5,
-            0xC6,
-            0xC7,
-            0xC9,
-            0xCA,
-            0xCB,
-            0xCD,
-            0xCE,
-            0xCF,
-        }:
-            if length < 8:
+        segment = stream.read(count)
+        if len(segment) != count:
+            break
+        if 0xC0 <= code[0] <= 0xCF and code[0] not in (0xC4, 0xC8, 0xCC):
+            if count < 6:
                 break
-            height, width = struct.unpack(">HH", raw[offset + 3 : offset + 7])
+            height, width = struct.unpack_from(">HH", segment, 1)
             return width, height
-        offset += length
     raise ValueError("invalid_image_header")
 
 
@@ -251,6 +243,48 @@ def snapshot_task_files(workspace_dir: str, paths: tuple[str, ...]) -> dict:
     return result
 
 
+def _file_evidence(workspace_dir, path, *, produced=False, before=None):
+    """Hash a single file version and reject changes during verification."""
+    files = ConfinedDirectory(workspace_dir)
+    target = files.resolve(path, must_exist=True)
+    initial = target.stat()
+    size = initial.st_size
+    if not stat.S_ISREG(initial.st_mode) or (produced and not size):
+        raise ValueError("Expected a regular file and nonempty output")
+    if before and before.get(path) == (initial.st_mtime_ns, size):
+        raise ValueError("The existing file was not updated by this task")
+
+    def unchanged(info):
+        return (
+            os.path.samestat(initial, info)
+            and info.st_size == size
+            and info.st_mtime_ns == initial.st_mtime_ns
+        )
+
+    digest = hashlib.sha256()
+    media = None
+    with target.open("rb") as stream:
+        if not unchanged(os.fstat(stream.fileno())):
+            raise ValueError("The file was replaced before verification")
+        if produced and target.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
+            media = image_media_type(path, stream.read(16))
+            if media in {"image/png", "image/jpeg"} and min(_dimensions(stream, media)) <= 0:
+                raise ValueError("Image dimensions must be positive")
+            stream.seek(0)
+        remaining = size
+        while remaining:
+            block = stream.read(min(remaining, 1024 * 1024))
+            if not block:
+                raise ValueError("The file ended during verification")
+            digest.update(block)
+            remaining -= len(block)
+        if stream.read(1) or not unchanged(os.fstat(stream.fileno())):
+            raise ValueError("The file changed during verification")
+    if not unchanged(files.resolve(path, must_exist=True).stat()):
+        raise ValueError("The workspace no longer contains the verified file")
+    return digest.hexdigest(), size, media
+
+
 def verify_task_files(
     workspace_dir: str, paths: tuple[str, ...], before: dict | None = None
 ) -> list[dict]:
@@ -258,28 +292,14 @@ def verify_task_files(
     files = []
     for path in paths:
         try:
-            target = ConfinedDirectory(workspace_dir).resolve(path, must_exist=True)
-            size = target.stat().st_size
-            if not target.is_file() or not 0 < size <= 100 * 1024 * 1024:
-                raise ValueError("Output is empty or exceeds 100 MiB")
-            if before and before.get(path) == (target.stat().st_mtime_ns, size):
-                raise ValueError("The existing file was not updated by this task")
-            with target.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            media_type = None
-            if target.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
-                with target.open("rb") as stream:
-                    media_type = image_media_type(path, stream.read(16))
-                    if media_type in {"image/png", "image/jpeg"}:
-                        stream.seek(0)
-                        width, height = _dimensions(stream.read(), media_type)
-                        if width <= 0 or height <= 0:
-                            raise ValueError("Image dimensions must be positive")
+            digest, size, media_type = _file_evidence(
+                workspace_dir, path, produced=True, before=before
+            )
             files.append(
                 {
                     "output_path": path,
                     "output_bytes": size,
-                    "output_format": target.suffix.lstrip("."),
+                    "output_format": PurePosixPath(path).suffix.lstrip("."),
                     "sha256": digest,
                     **({"media_type": media_type} if media_type else {}),
                 }
@@ -341,12 +361,7 @@ def verified_file_dependencies(step, responses, workspace_dir):
                 f"{step.title}: its connected file differs from the declared input."
             )
         try:
-            target = ConfinedDirectory(workspace_dir).resolve(
-                expected_path, must_exist=True
-            )
-            with target.open("rb") as stream:
-                actual_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-            actual_size = target.stat().st_size
+            actual_hash, actual_size, _ = _file_evidence(workspace_dir, expected_path)
         except (OSError, ValueError) as error:
             raise _invalid(
                 f"{step.title}: its connected file is unavailable."
