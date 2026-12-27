@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "wright-workflow"
-version = "0.1.0.dev2"
+version = "0.1.0.dev3"
 description = "Native Wright workflow format, parser and reference executor"
 readme = "FORMAT.md"
 license = "MIT"
@@ -20,4 +20,4 @@ packages = ["src/wright_workflow"]
 
 [tool.hatch.build.targets.sdist]
 ignore-vcs = true
-include = ["/src/wright_workflow/**/*.py", "/src/wright_workflow/schemas/*.json", "/tests/**/*.py", "/examples", "/FORMAT.md", "/LICENSE", "/pyproject.toml"]
+include = ["/src/wright_workflow/**/*.py", "/src/wright_workflow/schemas/*.json", "/tests/**/*.py", "/examples/handoff/configure.py", "/examples/handoff/length.workflow.wflow", "/examples/handoff/provider.py", "/FORMAT.md", "/LICENSE", "/pyproject.toml"]

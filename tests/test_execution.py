@@ -19,6 +19,40 @@ def configuration():
     return runpy.run_path(str(EXAMPLE / "configure.py"))["configuration"]()
 
 
+@pytest.mark.parametrize(
+    "value", [["private detail"], {"name": "private detail"}, None, False]
+)
+@pytest.mark.parametrize(
+    "subject,field,original",
+    [
+        ("writer", "performed_by", "configured_tool"),
+        ("writer", "provided_by", "engineer"),
+        ("coordinates_to_reader", "type", "item"),
+    ],
+)
+def test_malformed_authoring_value_stops_before_run(
+    tmp_path, subject, field, original, value
+):
+    source = SOURCE
+    if field == "provided_by":
+        source = source.replace("task writer", "input writer").replace(
+            'performed_by: "configured_tool"', 'provided_by: "engineer"', 1
+        )
+    source = source.replace(
+        f'{field}: "{original}"', f"{field}: {json.dumps(value)}", 1
+    )
+    run_dir = tmp_path / "run"
+    with pytest.raises(WorkflowSourceExecutionError) as info:
+        run(source, {}, {}, run_dir)
+    assert info.value.code == "WORKFLOW_NOT_READY"
+    assert subject in str(info.value) and field in str(info.value)
+    if field != "type":
+        assert info.value.block_id == subject
+    assert info.value.correction
+    assert "private detail" not in str(info.value) + info.value.correction
+    assert not run_dir.exists()
+
+
 def test_real_two_provider_handoff(tmp_path):
     bindings = configuration()
     receipt = run(parse(SOURCE), {}, bindings, tmp_path)
