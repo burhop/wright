@@ -128,9 +128,15 @@ def validate_authoring_sections(sections):
                 f"{kind} {section['id']} is missing authoring fields: {', '.join(sorted(missing))}.",
                 "Complete these fields in the workspace workflow source before running.",
             )
+        if kind == "connection" and not isinstance(fields["type"], str):
+            raise _invalid(
+                f"Connection {section['id']} requires a text value for type.",
+                "Use item, order, approval, or revision for the connection type.",
+            )
         if kind in {"task", "input"}:
-            actor = fields.get("provided_by" if kind == "input" else "performed_by")
-            if actor not in {
+            actor_field = "provided_by" if kind == "input" else "performed_by"
+            actor = fields[actor_field]
+            if not isinstance(actor, str) or actor not in {
                 "engineer",
                 "configured_tool",
                 "company_library",
@@ -138,8 +144,11 @@ def validate_authoring_sections(sections):
                 "ai_then_engineer",
             }:
                 raise _invalid(
-                    f"{section['id']}: unknown performer {actor!r}.",
+                    f"{section['id']}: unknown performer {actor!r}."
+                    if isinstance(actor, str)
+                    else f"{section['id']}.{actor_field} must be a performer name.",
                     "Use engineer, configured_tool, company_library, ai_assisted, or ai_then_engineer.",
+                    block_id=section["id"],
                 )
             for direction in ("inputs", "outputs"):
                 if not isinstance(fields[direction], list):
